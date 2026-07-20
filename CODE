@@ -1,0 +1,322 @@
+import argparse
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from datetime import datetime
+
+DATA_FILE = "wifi_heatmap_data.json"
+
+
+# ---------------------------------------------------------------------------
+# Scanning (same core logic as the original finder, trimmed to what's needed)
+# ---------------------------------------------------------------------------
+
+def run(cmd):
+    try:
+        out = subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL)
+        return out.decode(errors="ignore")
+    except Exception:
+        return ""
+
+
+def parse_nmcli(output):
+    networks = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(":")
+        networks.append({
+            "SSID": parts[0] if len(parts) > 0 else "",
+            "BSSID": parts[1] if len(parts) > 1 else "",
+            "Signal": parts[2] if len(parts) > 2 else "",
+            "Channel": parts[3] if len(parts) > 3 else "",
+        })
+    return networks
+
+
+def parse_iwlist(output):
+    networks = []
+    cells = re.split(r"Cell \d+ - ", output)
+    for cell in cells[1:]:
+        bssid_m = re.search(r"Address: ([0-9A-Fa-f:]{17})", cell)
+        ssid_m = re.search(r'ESSID:"(.*)"', cell)
+        quality_m = re.search(r"Quality=(\d+)/(\d+)", cell)
+        signal_dbm_m = re.search(r"Signal level=(-?\d+)", cell)
+        channel_m = re.search(r"Channel:(\d+)", cell)
+        signal = None
+        if quality_m:
+            signal = round(100 * int(quality_m.group(1)) / int(quality_m.group(2)))
+        elif signal_dbm_m:
+            signal = int(signal_dbm_m.group(1))
+        networks.append({
+            "SSID": ssid_m.group(1) if ssid_m else "",
+            "BSSID": bssid_m.group(1) if bssid_m else "",
+            "Signal": signal,
+            "Channel": channel_m.group(1) if channel_m else "",
+        })
+    return networks
+
+
+def parse_mac(output):
+    networks = []
+    for line in output.splitlines()[1:]:
+        parts = re.split(r"\s{2,}", line.strip())
+        if not parts or not parts[0]:
+            continue
+        networks.append({
+            "SSID": parts[0],
+            "BSSID": parts[1] if len(parts) > 1 else "",
+            "Signal": parts[2] if len(parts) > 2 else "",
+            "Channel": parts[3] if len(parts) > 3 else "",
+        })
+    return networks
+
+
+def parse_windows(output):
+    networks = []
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("SSID "):
+            parts = line.split(":", 1)
+            networks.append({"SSID": parts[1].strip() if len(parts) > 1 else ""})
+        elif line.startswith("BSSID") and networks:
+            parts = line.split(":", 1)
+            networks[-1]["BSSID"] = parts[1].strip() if len(parts) > 1 else ""
+        elif line.startswith("Signal") and networks:
+            parts = line.split(":", 1)
+            raw = parts[1].strip() if len(parts) > 1 else ""
+            networks[-1]["Signal"] = raw.rstrip("%")
+    return networks
+
+
+def list_networks():
+    sys_plat = platform.system()
+    if sys_plat == "Windows":
+        return parse_windows(run("netsh wlan show networks mode=Bssid"))
+    if sys_plat == "Darwin":
+        cmd = ("/System/Library/PrivateFrameworks/Apple80211.framework/"
+        "Versions/Current/Resources/airport -s")
+        return parse_mac(run(cmd))
+    out = run("nmcli -t -f SSID,BSSID,SIGNAL,CHAN dev wifi")
+    if out:
+        return parse_nmcli(out)
+    out = run("iwlist scanning")
+    if out:
+        return parse_iwlist(out)
+    return []
+
+
+def cmd_scan(args):
+    nets = list_networks()
+    if not nets:
+        print("No networks found, or required scanning tool isn't available "
+        "(nmcli/iwlist/airport/netsh).")
+        return
+    print(f"Found {len(nets)} networks:\n")
+    for n in nets:
+        print(f"SSID: {n.get('SSID', '')}")
+        print(f"  BSSID:   {n.get('BSSID', '')}")
+        print(f"  Signal:  {n.get('Signal', '')}")
+        print(f"  Channel: {n.get('Channel', '')}\n")
+
+
+# ---------------------------------------------------------------------------
+# Recording points
+# ---------------------------------------------------------------------------
+
+def load_data():
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, "r") as f:
+            return json.load(f)
+    return {"points": []}
+
+
+def save_data(data):
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def get_signal_for_ssid(ssid):
+    """Scan and return the best-matching signal reading for the given SSID."""
+    nets = list_networks()
+    matches = [n for n in nets if n.get("SSID", "").strip() == ssid]
+    if not matches:
+        return None
+    # try to coerce signal to a number (dBm or percent, whatever the platform gives)
+    for n in matches:
+        try:
+            return float(str(n.get("Signal", "")).strip())
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def cmd_record(args):
+    signal = args.signal
+    if signal is None:
+        print(f"Scanning for '{args.ssid}'...")
+        signal = get_signal_for_ssid(args.ssid)
+        if signal is None:
+            print(f"Could not find network '{args.ssid}' in scan results.")
+            print("Options:")
+            print("  - Make sure you're near enough to detect it")
+            print("  - Pass a value manually with --signal <number>")
+            sys.exit(1)
+
+    data = load_data()
+    point = {
+        "label": args.label,
+        "x": args.x,
+        "y": args.y,
+        "ssid": args.ssid,
+        "signal": signal,
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    }
+    data["points"].append(point)
+    save_data(data)
+    print(f"Recorded: {args.label!r} at ({args.x}, {args.y}) -> signal {signal}")
+    print(f"Total points recorded: {len(data['points'])}")
+
+
+def cmd_list(args):
+    data = load_data()
+    if not data["points"]:
+        print("No points recorded yet. Use the 'record' command first.")
+        return
+    print(f"{len(data['points'])} recorded points:\n")
+    for p in data["points"]:
+        print(f"  {p['label']:<20} ({p['x']}, {p['y']})  signal={p['signal']}  "
+            f"[{p['timestamp']}]")
+
+
+def cmd_clear(args):
+    if os.path.exists(DATA_FILE):
+        os.remove(DATA_FILE)
+        print("Cleared all recorded points.")
+    else:
+        print("No data file to clear.")
+
+
+# ---------------------------------------------------------------------------
+# Plotting
+# ---------------------------------------------------------------------------
+
+def cmd_plot(args):
+    try:
+        import numpy as np
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from scipy.interpolate import griddata
+    except ImportError as e:
+        print(f"Missing plotting dependency: {e}")
+        print("Install with: pip install matplotlib numpy scipy")
+        sys.exit(1)
+
+    data = load_data()
+    points = data["points"]
+    if len(points) < 3:
+        print(f"Need at least 3 recorded points to interpolate a heatmap "
+        f"(you have {len(points)}). Use the 'record' command more.")
+        sys.exit(1)
+
+    xs = np.array([p["x"] for p in points], dtype=float)
+    ys = np.array([p["y"] for p in points], dtype=float)
+    signals = np.array([p["signal"] for p in points], dtype=float)
+    labels = [p["label"] for p in points]
+
+    # Build an interpolation grid slightly padded beyond the recorded extent
+    pad = 1.0
+    grid_x, grid_y = np.mgrid[
+        xs.min() - pad:xs.max() + pad:200j,
+        ys.min() - pad:ys.max() + pad:200j,
+    ]
+    grid_z = griddata((xs, ys), signals, (grid_x, grid_y), method="cubic")
+    # If cubic interpolation fails (e.g. points are collinear or too few),
+    # try fallbacks so users get a result instead of a hard failure.
+    if grid_z is None or np.all(np.isnan(grid_z)):
+        for method in ("linear", "nearest"):
+            grid_z = griddata((xs, ys), signals, (grid_x, grid_y), method=method)
+            if grid_z is not None and not np.all(np.isnan(grid_z)):
+                break
+        if grid_z is None or np.all(np.isnan(grid_z)):
+            print("Interpolation failed: ensure you have at least 3 non-collinear points and try again.")
+            sys.exit(1)
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+    im = ax.imshow(
+        grid_z.T,
+        extent=(xs.min() - pad, xs.max() + pad, ys.min() - pad, ys.max() + pad),
+        origin="lower",
+        cmap="RdYlGn",  # red = weak, green = strong
+        aspect="equal",
+        alpha=0.85,
+    )
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label("Signal strength")
+
+    ax.scatter(xs, ys, c="black", s=40, zorder=3, edgecolors="white")
+    for x, y, label, sig in zip(xs, ys, labels, signals):
+        ax.annotate(f"{label}\n({sig:g})", (x, y), textcoords="offset points",
+            xytext=(6, 6), fontsize=8, zorder=4)
+
+    ax.set_title(f"Wi-Fi Signal Heatmap — {points[0]['ssid']}")
+    ax.set_xlabel("X (your chosen units, e.g. meters/steps)")
+    ax.set_ylabel("Y (your chosen units)")
+
+    fig.tight_layout()
+    fig.savefig(args.output, dpi=150)
+    print(f"Saved heatmap to {args.output}")
+
+
+# ---------------------------------------------------------------------------
+# CLI wiring
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Wi-Fi signal heatmapper for your own home/office network."
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("scan", help="List nearby Wi-Fi networks right now")
+
+    p_record = sub.add_parser("record", help="Record a signal reading at a point")
+    p_record.add_argument("--ssid", required=True, help="Your network's SSID")
+    p_record.add_argument("--label", required=True, help="Name for this point, e.g. 'Kitchen'")
+    p_record.add_argument("--x", type=float, required=True, help="X coordinate on your floor plan")
+    p_record.add_argument("--y", type=float, required=True, help="Y coordinate on your floor plan")
+    p_record.add_argument("--signal", type=float, default=None, help="Manually supply a signal value instead of scanning")
+
+    sub.add_parser("list", help="List all recorded points")
+    sub.add_parser("clear", help="Delete all recorded points")
+
+    p_plot = sub.add_parser("plot", help="Render the heatmap image")
+    p_plot.add_argument("--output", default="heatmap.png", help="Output image path")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        # No subcommand given (e.g. you hit "Run" in an editor with no args) —
+        # show help instead of a bare argparse error.
+        parser.print_help()
+        prog = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "wifi_heatmap.py"
+        print(f"\nTip: try 'python3 {prog} scan' to get started.")
+        sys.exit(0)
+
+    {
+        "scan": cmd_scan,
+        "record": cmd_record,
+        "list": cmd_list,
+        "clear": cmd_clear,
+        "plot": cmd_plot,
+    }[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
+
+
