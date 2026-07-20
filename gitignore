@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+wifi_heatmap_data.json
+heatmap.png
